@@ -1,0 +1,84 @@
+name: PR 4691 regression validation
+
+on:
+  push:
+    branches:
+      - validation/pr4691-ci-20261227
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MUJOCO_GL: egl
+      HF_HOME: /mnt/cache/huggingface
+      UV_CACHE_DIR: /mnt/cache/uv
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d2c643d1902911db92a6b29183a8be9c90196bbe
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Prepare dependencies
+        run: |
+          sudo mkdir -p /mnt/cache
+          sudo chown -R "$USER" /mnt/cache
+          sudo apt-get update
+          sudo apt-get install -y build-essential git curl libglib2.0-0 libegl1-mesa-dev ffmpeg libusb-1.0-0-dev speech-dispatcher libgeos-dev portaudio19-dev
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990
+        with:
+          enable-cache: false
+          version: "0.11.30"
+          python-version: "3.12"
+      - name: Install locked dataset test environment
+        run: uv sync --locked --extra test --extra dataset
+      - name: Verify dataset tier collection
+        run: uv run --no-sync pytest --collect-only -q -m dataset tests/scripts/test_lerobot_eval_episode_cardinality.py
+      - name: Reproduce cardinality mismatch on upstream
+        shell: bash
+        run: |
+          git restore --source=9f4476652dc4371618fcbe1607620e2e3b9e46a2 -- src/lerobot/scripts/lerobot_eval.py
+          set +e
+          uv run --no-sync pytest -q -m dataset tests/scripts/test_lerobot_eval_episode_cardinality.py -k test_eval_policy_returns_exactly_requested_episode_data --junitxml=/tmp/episode-cardinality-red.xml
+          result=$?
+          set -e
+          git restore --source=HEAD -- src/lerobot/scripts/lerobot_eval.py
+          test "$result" -eq 1
+          uv run --no-sync python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("/tmp/episode-cardinality-red.xml").findall(".//testcase")
+          expected_failures = {f"test_eval_policy_returns_exactly_requested_episode_data[{n}]" for n in (1, 2, 4, 5, 7)}
+          observed_failures = {case.attrib["name"] for case in cases if case.find("failure") is not None}
+          observed_errors = [case.attrib["name"] for case in cases if case.find("error") is not None or case.find("skipped") is not None]
+          assert len(cases) == 7, len(cases)
+          assert observed_failures == expected_failures, observed_failures
+          assert not observed_errors, observed_errors
+          for case in cases:
+              failure = case.find("failure")
+              if failure is not None:
+                  assert "assert episode_ids == list(range(n_episodes))" in (failure.text or ""), failure.text
+          print("Confirmed five cardinality failures and two divisible-batch passes on upstream.")
+          PY
+      - name: Run patched dataset regressions
+        run: uv run --no-sync pytest -q -m dataset tests/scripts/test_lerobot_eval_episode_cardinality.py --junitxml=/tmp/episode-cardinality-green.xml
+      - name: Verify all 14 regression cases executed
+        run: |
+          uv run --no-sync python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("/tmp/episode-cardinality-green.xml").findall(".//testcase")
+          assert len(cases) == 14, len(cases)
+          assert all(all(case.find(tag) is None for tag in ("failure", "error", "skipped")) for case in cases)
+          print("14/14 regression cases passed.")
+          PY
+      - name: Run adjacent evaluation tests
+        run: uv run --no-sync pytest -q tests/scripts/test_lerobot_eval.py
+      - name: Check lint and formatting
+        run: |
+          uvx --from ruff==0.14.1 ruff check src/lerobot/scripts/lerobot_eval.py tests/scripts/test_lerobot_eval_episode_cardinality.py
+          uvx --from ruff==0.14.1 ruff format --check src/lerobot/scripts/lerobot_eval.py tests/scripts/test_lerobot_eval_episode_cardinality.py
+          git diff --check 9f4476652dc4371618fcbe1607620e2e3b9e46a2 HEAD
+          git diff --exit-code
